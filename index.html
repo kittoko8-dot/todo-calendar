@@ -361,7 +361,7 @@ function renderBk(){
 /* ---------- Todos checked off on the home-screen widget ---------- */
 // The widget writes {done: {todoId: doneAtMillis}} to widget-done.json; apply those here,
 // then remove the applied entries from the file.
-const WFILE = 'widget-done.json', AFILE = 'widget-add.json', WAPPLIED = 'tc-widget-applied';
+const WFILE = 'widget-done.json', AFILE = 'widget-add.json', WAPPLIED = 'tc-widget-applied-v2';
 let widgetBusy = false;
 function b64dec(s){
   const bin = atob(String(s || '').replace(/\s/g, ''));
@@ -406,36 +406,52 @@ async function pullWidgetDone(){
     const ids = Object.keys(done);
     if (!ids.length) return;
     const applied = loadJ(WAPPLIED, []);
+    const rest = {}; // completions whose Todo isn't in the app yet: keep them for a later check
     let n = 0;
     for (const id of ids) {
       const key = id + ':' + done[id];
       if (applied.includes(key)) continue; // already applied once; respect a later undo in the app
       const t = S.todos.find(x => x.id === id);
-      if (t && !t.done) { t.done = true; t.doneAt = Number(done[id]) || Date.now(); n++; }
+      if (!t) { if (Date.now() - Number(done[id]) < 30 * 86400000) rest[id] = done[id]; continue; }
+      if (!t.done) { t.done = true; t.doneAt = Number(done[id]) || Date.now(); n++; }
       applied.push(key);
     }
     saveJ(WAPPLIED, applied.slice(-500));
-    if (n) { persist(); markChanged(); render(); toast(`ウィジェットで完了したTodoを反映しました（${n}件）`); }
-    // Clear the file so it doesn't grow; if the widget wrote meanwhile, the sha check fails and we retry later.
-    await ghFetch({method:'PUT', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({message:'ウィジェットの完了を反映', content: b64enc(JSON.stringify({done:{}})), sha: meta.sha})}, WFILE);
+    if (n) { persist(); markChanged(); scheduleBackup(1500); render(); toast(`ウィジェットで完了したTodoを反映しました（${n}件）`); }
+    // Remove handled entries so the file doesn't grow; if the widget wrote meanwhile, the sha check fails and we retry later.
+    if (Object.keys(rest).length !== ids.length) await ghFetch({method:'PUT', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({message:'ウィジェットの完了を反映', content: b64enc(JSON.stringify({done: rest})), sha: meta.sha})}, WFILE);
   } catch(e) {
     // offline or GitHub unreachable: try again next time the app opens
   } finally { widgetBusy = false; }
 }
 
-window.addEventListener('online', () => { renderBk(); scheduleBackup(2000); setTimeout(pullWidgetDone, 1000); });
+// Keep checking while the app is on screen: the widget's change may reach GitHub a little after the app opens.
+let widgetPollT = null;
+function pollWidget(){
+  clearTimeout(widgetPollT);
+  const t0 = Date.now();
+  const step = async () => {
+    if (document.hidden) return;
+    await pullWidgetDone();
+    clearTimeout(widgetPollT);
+    widgetPollT = setTimeout(step, Date.now() - t0 < 60000 ? 5000 : 30000);
+  };
+  step();
+}
+
+window.addEventListener('online', () => { renderBk(); scheduleBackup(2000); setTimeout(pollWidget, 1000); });
 window.addEventListener('offline', renderBk);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { if (isDirty() && configured() && navigator.onLine) backupNow(false); }
-  else pullWidgetDone();
+  else pollWidget();
 });
 function initStore(){
   backend = localBackend();
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch(e) {}
   render(); renderBk();
   if (configured() && isDirty()) scheduleBackup(3000);
-  setTimeout(pullWidgetDone, 800);
+  setTimeout(pollWidget, 300);
 }
 
 /* ---------- backup & settings sheet ---------- */
@@ -728,7 +744,9 @@ function openTodo(t){
     e.preventDefault();
     const title = $('#f-title').value.trim();
     if (!title) { $('#f-title').focus(); toast('内容を入力してください'); return; }
-    const item = Object.assign(v, { id: v.id || newId(), title, priority: pri, showFrom: $('#f-from').value || today(), due: $('#f-due').value || '', memo: $('#f-memo').value.trim(), done: !!v.done, created: v.created || Date.now() });
+    const item = Object.assign(v, { id: v.id || newId(), title, priority: pri, showFrom: $('#f-from').value || today(), due: $('#f-due').value || '', memo: $('#f-memo').value.trim(), created: v.created || Date.now() });
+    const cur = S.todos.find(x => x.id === item.id); // may have been completed on the widget while this sheet was open
+    item.done = !!(cur || v).done; item.doneAt = (cur || v).doneAt || null;
     backend.save('todos', item);
     closeSheet();
     if (item.showFrom > today()) toast(`${md(item.showFrom)}から表示されます`);
